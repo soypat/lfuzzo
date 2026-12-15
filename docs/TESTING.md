@@ -19,6 +19,18 @@ Add `-fuzzminimizetime 240s` for long-running targets so a failing input is
 minimized. Inputs that reach new code are kept in `$(go env GOCACHE)/fuzz`,
 which can seed another machine before it starts fuzzing.
 
+Most lneto targets are 32 bit, where a length held in an `int` can wrap. Test
+and fuzz there too, with lneto cloned in `./lneto`:
+
+```sh
+GOARCH=386 go test -p 2 -skip TestTinyGoTest ./... ./lneto/...
+GOARCH=386 go test -run XXX -fuzz 'FuzzStackPair$' -fuzztime 5m -parallel 4 ./model/
+```
+
+Fuzz on 64 bits first: 32 bit fuzzing has no coverage guidance and mutates the
+inputs saved by 64 bit runs. Run one command at a time and keep `-p` and
+`-parallel` low: they default to one per CPU, which can exhaust memory.
+
 ## Where a fuzzer belongs
 
 Packages are split by how inputs are generated; see the table in the
@@ -29,6 +41,9 @@ Packages are split by how inputs are generated; see the table in the
 - `mutation` for traffic between two stacks, rewritten on the wire.
 - `model` for scripted application actions on two stacks or Handlers,
   including property-based testing with Hegel.
+- `differential` for parsers with a standard library counterpart: what lneto
+  accepts must be read the same by Go's parser. Mismatches carry a class;
+  `-known=class,...` skips classes already understood.
 - `regress` for fixed tests of bugs found by fuzzing, without fuzzing.
 
 Add a target to the existing file of its package and topic. Its doc comment
@@ -46,7 +61,9 @@ that catches wrong behaviour that does not crash:
 - **Exact capacity.** Give lneto buffers with no spare capacity, so a read or
   write past the length panics instead of going unnoticed.
 - **Determinism.** The same input must give the same output. `FuzzOracle`
-  runs a stream twice with different bytes past each frame's length.
+  runs a stream twice with different bytes past each frame's length. Set
+  `Nanotime` in every `xnet.StackConfig`: the default clock seeds sequence
+  numbers and DNS ports, so an input would not replay the same.
 - **Roundtrip.** Decoding the encoding of a decoded value gives the same value.
 - **No allocation.** Handling traffic must not allocate in steady state, see
   `FuzzNoAlloc`.

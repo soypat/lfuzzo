@@ -45,6 +45,7 @@ func newFuzzStackCfg(t testing.TB, mtu uint16, icmpq int) (*xnet.StackAsync, []u
 	s := new(xnet.StackAsync)
 	err := s.Reset(xnet.StackConfig{
 		Hostname: "fz-1", RandSeed: 1, StaticAddress4: fzIP4, StaticAddress6: fzIP6,
+		Nanotime:  func() int64 { return 1 }, // Seeds the DNS port: an input must build the same packets.
 		IPv6Stack: xnet.DefaultStack6(), HardwareAddress: fzMAC, MTU: mtu, ICMPQueueLimit: icmpq,
 		MaxActiveTCPPorts: 4, MaxActiveUDPPorts: 4, PassivePeers: 4,
 		AcceptMulticast: true, AcceptIPv4Broadcast: true,
@@ -214,6 +215,8 @@ func addStreamSeeds(f *testing.F) {
 	f.Add(uint8(200), uint8(2), []byte{1, 0x30, 32, 135, 0, 0, 0, 0, 0, 0, 0, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 0, 0, 0, 0, 2})
 	f.Add(uint8(0), uint8(0), []byte{0, 0x01, 40, 0, 67, 0, 0, 0, 0, 0, 0, 2, 1, 6, 0})
 	f.Add(uint8(0), uint8(0), []byte{0, 0x05, 3, 0, 53, 0, 53, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+	// TCP to the DNS client port, which changed between runs and failed FuzzOracle.
+	f.Add(uint8('7'), uint8(3), []byte("0X00000000000000B0000000000000000000000000000"))
 }
 
 // FuzzIngress: one crafted packet into a fully active stack, then egress and result readout.
