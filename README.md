@@ -12,6 +12,7 @@ Packages are split by how fuzz inputs are generated. What counts as a failure is
 | `synth`     | Build valid frames from fuzz bytes (checksums, ports and transaction IDs fixed up) and feeds them to a `xnet.StackAsync` with every service active. |
 | `roundtrip` | Codec fuzzing: decode, encode, decode again, and compare. |
 | `model`     | Drive two `xnet.StackAsync` through a fuzzed script of application actions (writes, reads, pings, closes) and check what the stacks must guarantee. |
+| `differential` | Parse the same input with lneto and the Go standard library (`net/http`, `net/url`, `mime/multipart`) and compare. `-known=class,...` skips mismatch classes already understood. |
 | `regress`   | Fixed tests for bugs found by fuzzing. No fuzzing. |
 | `check`     | Shared oracles (well-formed egress frames, lengths, checksums). Not a test package. |
 

@@ -14,6 +14,7 @@ go.work.sum
 *.test
 # Test coverage profiles.
 profiles/
+/fuzz.sh
 
 # Dependency directories after running `go mod vendor`
 vendor/

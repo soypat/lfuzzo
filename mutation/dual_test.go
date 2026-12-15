@@ -61,6 +61,7 @@ func testRandHTTPSetup(t *testing.T, mtcp *lfuzzo.MutatorTCPBasic, cfg uint64, s
 			HardwareAddress:     [6]byte{10, 0, 0, id},
 			StaticAddress4:      [4]byte{10, 0, 0, id},
 			RandSeed:            int64(rng),
+			Nanotime:            func() int64 { return 1 }, // Seeds ISNs: an input must replay the same.
 			MTU:                 uint16(mtu),
 			Hostname:            "fuzzdual",
 			ICMPQueueLimit:      2,
@@ -94,7 +95,7 @@ func testRandHTTPSetup(t *testing.T, mtcp *lfuzzo.MutatorTCPBasic, cfg uint64, s
 	}
 	const svPort = 80
 	var listener tcp.Listener
-	must(listener.Reset(svPort, pool))
+	must(listener.Reset(svPort, pool, sv.ListenerISS()))
 	must(sv.RegisterListenerTCP(&listener))
 
 	var clConn tcp.Conn
@@ -141,6 +142,7 @@ func testRandHTTPSetup(t *testing.T, mtcp *lfuzzo.MutatorTCPBasic, cfg uint64, s
 	hdr.SetMethod("GET")
 	hdr.SetRequestTarget("/abc")
 	hdr.SetProtocol("HTTP/1.1")
+	hdr.Set("Host", "h") // httphi answers 400 without it, RFC 9112 3.2.
 	req, err := hdr.AppendRequest(nil)
 	if err != nil {
 		t.Fatal(err)
