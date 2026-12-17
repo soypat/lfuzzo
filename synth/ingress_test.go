@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/dns"
@@ -60,10 +61,19 @@ func newFuzzStackCfg(t testing.TB, mtu uint16, icmpq int) (*xnet.StackAsync, []u
 	}
 	s.SetGatewayHardwareAddr(fzPeer)
 	s.SetSubnet4(fzIP4, 24)
-	var pc udp.PacketConn
-	if pc.Configure(udp.PacketConnConfig{RxBuf: make([]byte, 4096), TxBuf: make([]byte, 4096), RxQueueSize: 4, TxQueueSize: 4}) == nil &&
-		pc.Open(netip.AddrPortFrom(netip.Addr{}, 53)) == nil {
-		err = s.RegisterListenerUDP(&pc)
+	var listener udp.Conn
+	err = listener.Configure(udp.ConnConfig{
+		RxBuf: make([]byte, 4096), TxBuf: make([]byte, 4096), RxQueueSize: 4, TxQueueSize: 4, MTU: mtu,
+		RWBackoff: func(uint) time.Duration { return lneto.BackoffFlagNop }, // Never waited on.
+	})
+	if err == nil {
+		err = listener.Open(53, netip.AddrPort{}) // From any remote.
+	}
+	if err == nil {
+		err = s.RegisterListenerUDP(&listener)
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 	err = s.StartDHCPv4Request([4]byte{})
 	if err != nil {
@@ -226,6 +236,7 @@ func FuzzIngress(f *testing.F) {
 	f.Add(uint8(0), uint8(0x03), make([]byte, 56))
 	f.Add(uint8(0), uint8(0x20), []byte{8, 0, 0, 0, 0, 1, 0, 1, 'h', 'i'})
 	f.Add(uint8(1), uint8(0x30), []byte{135, 0, 0, 0, 0, 0, 0, 0, 0x20, 0x01, 0x0d, 0xb8, 15: 0, 1})
+	f.Add(uint8(0), uint8(0x04), []byte{0, 1, 0, 0, 0, 0, 0, 0, 'x'})
 	f.Add(uint8(1), uint8(0x04), []byte{0, 1, 0, 0, 0, 0, 0, 0, 'x'})
 	f.Add(uint8(2), uint8(0), []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 2, 8, 6, 0, 1, 8, 0, 6, 4, 0, 2, 2, 0, 0, 0, 0, 2, 10, 0, 0, 2, 2, 0, 0, 0, 0, 1, 10, 0, 0, 1})
 	f.Fuzz(func(t *testing.T, mode, sel uint8, data []byte) {
