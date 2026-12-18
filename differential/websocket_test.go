@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -233,6 +234,133 @@ func FuzzWebsocketOpen(f *testing.F) {
 		got := make([]byte, 126)
 		if n, _, err := conn.ReadMessage(got); err != nil || !bytes.Equal(got[:n], want) {
 			mismatch(t, "first-message", data, string(got[:n])+" vs "+string(want))
+		}
+	})
+}
+
+// wsHandshake is the transport of a client whose request is served on reading the response to it.
+type wsHandshake struct {
+	wsTransport
+	serve func(request []byte) (response []byte)
+}
+
+func (tr *wsHandshake) Read(b []byte) (int, error) {
+	if tr.serve != nil {
+		tr.in = tr.serve(tr.out)
+		tr.serve = nil
+	}
+	return tr.wsTransport.Read(b)
+}
+
+// wsArena returns size bytes with capacity for more and a function that returns true if those past size were written to.
+func wsArena(size int) (buf []byte, overran func() bool) {
+	const spare = 1024
+	arena := bytes.Repeat([]byte{0xa5}, size+spare)
+	return arena[:size], func() bool { return len(bytes.Trim(arena[size:], "\xa5")) != 0 }
+}
+
+// FuzzWebsocketHandshake opens a websocket between a client and a server which may lack memory, with any fields sent along.
+// Either fails to, having sent nothing or what net/http reads whole, or the first message is received.
+//
+//	go test -run XXX -fuzz 'FuzzWebsocketHandshake$' -fuzztime 5m -parallel 4 ./differential/
+func FuzzWebsocketHandshake(f *testing.F) {
+	f.Add(uint16(512), uint8(16), uint8(200), uint16(400), uint8(255), false, []byte{})
+	f.Add(uint16(300), uint8(6), uint8(120), uint16(200), uint8(30), true, []byte{0x29, 'a', 0x52, 'b'})
+	f.Add(uint16(1000), uint8(5), uint8(255), uint16(130), uint8(0), true, []byte{0x13, 'a', 0x0c, 'b', 0xd0, 'c', 0x2d, 'd'})
+	// Request was written past the end of a send buffer with capacity to spare.
+	f.Add(uint16(300), uint8(6), uint8('O'), uint16(200), uint8(30), true, []byte("00A0"))
+	// Requested without a version, which did not fit the header, over a key set by the caller.
+	f.Add(uint16(535), uint8(3), uint8(209), uint16(400), uint8(232), true, []byte("\x940"))
+	names := [8]string{"Origin", "Cookie", "X-A", "Authorization", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Connection", "Upgrade"}
+	f.Fuzz(func(t *testing.T, hdrSize uint16, hdrFields, txSize uint8, respSize uint16, chunk uint8, noGrowth bool, fields []byte) {
+		if len(fields) > 32 {
+			return
+		}
+		const host = "example.com"
+		var hdr httpraw.HeaderV1
+		hdr.ConfigBufferGrowth(!noGrowth)
+		hdr.Reset(make([]byte, 0, 64+int(hdrSize&0x3ff)), 1+int(hdrFields&0x1f))
+		hdr.SetRequestTarget("/")
+		if !hdr.Set("Host", host) {
+			return
+		}
+		want := http.Header{}
+		for ; len(fields) >= 2; fields = fields[2:] {
+			name, value := names[fields[0]&7], strings.Repeat(string('a'+rune(fields[1]%26)), 1+int(fields[0]>>3)*3)
+			if name == "Origin" {
+				value = "http://" + host // Server refuses others.
+			}
+			if !hdr.Set(name, value) {
+				return
+			}
+			want.Set(name, value)
+		}
+
+		rx, rxOverran := wsArena(websocket.MinBufferSize + int(chunk&0xf))
+		tx, txOverran := wsArena(websocket.MinBufferSize + int(txSize))
+		client, server := new(websocket.Conn), newWSConn(t)
+		err := client.Configure(rx, tx, websocket.Config{Entropy: func(dst []byte) (int, error) { return copy(dst, wsNonce), nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		served := false
+		var acceptErr error
+		tr := &wsHandshake{wsTransport: wsTransport{chunk: int(chunk) + 1}}
+		tr.serve = func(request []byte) []byte {
+			served = true
+			req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(request)))
+			if err != nil {
+				t.Fatalf("request %q: %v", request, err)
+			}
+			want.Set("Upgrade", "websocket")
+			want.Set("Connection", "Upgrade")
+			want.Set("Sec-WebSocket-Version", "13")
+			want.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString([]byte(wsNonce)))
+			if req.Method != "GET" || !req.ProtoAtLeast(1, 1) || req.Host != host || !maps.EqualFunc(req.Header, want, slices.Equal) {
+				t.Fatalf("request %q does not have fields %v", request, want)
+			}
+			const requestLim = 2048
+			raw, rawOverran := wsArena(requestLim + int(respSize&0x1ff))
+			svTr := &wsTransport{in: request, chunk: len(request)}
+			var exch httphi.Exchange
+			exch.Configure(httphi.ExchangeConfig{RawBuf: raw, RequestBufferLim: requestLim, NumHeaderKVCap: 64})
+			exch.Acquire(svTr)
+			var mux httphi.MuxSlice
+			mux.Handle("/", func(exch *httphi.Exchange) {
+				if respSize&0x200 != 0 {
+					exch.StageHeader("X-Staged", strings.Repeat("s", int(respSize>>10)))
+				}
+				acceptErr = exch.AcceptWebsocket(server, sha1.New(), httphi.WebsocketConfig{})
+				if acceptErr == nil {
+					acceptErr = server.WriteMessage(websocket.FrameText, []byte("hello"))
+				}
+			})
+			httphi.Handle(&exch, &mux, nil)
+			if acceptErr != nil && (acceptErr != lneto.ErrBufferFull || len(svTr.out) > 0) {
+				t.Fatalf("accept: %v, responded %q", acceptErr, svTr.out)
+			} else if rawOverran() {
+				t.Fatal("exchange wrote past its buffer")
+			}
+			return svTr.out
+		}
+		err = client.OpenClient(tr, &hdr, sha1.New())
+		switch {
+		case rxOverran():
+			t.Fatal("wrote past the receive buffer")
+		case txOverran():
+			t.Fatal("wrote past the send buffer")
+		case !served && (err == nil || len(tr.out) > 0):
+			t.Fatalf("opened with %v after sending %q", err, tr.out)
+		case err == nil && acceptErr != nil:
+			t.Fatal("opened to a server that did not:", acceptErr)
+		case err != nil && served && acceptErr == nil && hdrSize&0x3ff >= 512 && hdrFields&0x1f >= 8:
+			t.Fatal("failed with memory to spare:", err)
+		case err != nil:
+			return
+		}
+		var msg [8]byte
+		if n, op, err := client.ReadMessage(msg[:]); err != nil || op != websocket.FrameText || string(msg[:n]) != "hello" {
+			t.Fatalf("first message %v %q: %v", op, msg[:n], err)
 		}
 	})
 }

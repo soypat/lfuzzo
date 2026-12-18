@@ -213,6 +213,14 @@ func openWSClient(conn *websocket.Conn, tr *wsTransport) error {
 	return conn.OpenClient(tr, &hdr, sha1.New())
 }
 
+// appendWSResponse appends the response that accepts req, the request of a client.
+func appendWSResponse(dst, req []byte) []byte {
+	_, req, _ = bytes.Cut(req, []byte("Sec-WebSocket-Key:"))
+	key, _, _ := bytes.Cut(bytes.TrimSpace(req), []byte("\r\n"))
+	dst = append(dst, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "...)
+	return append(httpraw.AppendWebsocketAccept(dst, key, sha1.New()), "\r\n\r\n"...)
+}
+
 // FuzzWebsocketRecv has a websocket.Conn receive anything from its peer, through any buffer size and in reads of any size
 // which may time out halfway. Messages, answers and errors must be those of the RFC, as read by wsReceive.
 //
@@ -256,11 +264,7 @@ func FuzzWebsocketRecv(f *testing.F) {
 		conn := newWSConn(t, websocket.MinBufferSize+int(rxSize), 512)
 		if isClient {
 			tr.onEmpty = func() {
-				_, req, _ := bytes.Cut(out, []byte("Sec-WebSocket-Key:"))
-				key, _, _ := bytes.Cut(bytes.TrimSpace(req), []byte("\r\n"))
-				in = append(in, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "...)
-				in = append(httpraw.AppendWebsocketAccept(in, key, sha1.New()), "\r\n\r\n"...)
-				in = append(in, wire...)
+				in = append(appendWSResponse(in, out), wire...)
 				tr.onEmpty = nil
 			}
 			in = nil
@@ -398,6 +402,7 @@ type wsPeer struct {
 	conn    *websocket.Conn
 	sent    []wsMessage // The last is being sent in fragments if not whole.
 	rcvd    []wsMessage // As above.
+	key     uint32      // Last returned by Ping. Only FuzzWebsocketNested.
 	ping    uint32
 	pinged  bool
 	closed  bool // Wrote a Close frame.
@@ -559,4 +564,367 @@ func (p *wsPeer) read(t *testing.T, size int) bool {
 	}
 	p.readErr = err
 	return false
+}
+
+// FuzzWebsocketNested has a websocket.Conn read while blocked on writing and write while blocked on reading, both from within the calls
+// to its transport, as goroutines sharing it may. Writes to the transport and entropy may fail. What it sends must be whole messages
+// as written, nothing after one cut short, and answers to all that its peer sent.
+//
+//	go test -run XXX -fuzz 'FuzzWebsocketNested$' -fuzztime 5m -parallel 4 ./model/
+func FuzzWebsocketNested(f *testing.F) {
+	for _, isClient := range []bool{false, true} {
+		f.Add(isClient, uint8(0), []byte{0, 5, 1, 41, 5, 0, 3, 200, 0xe1, 2, 0, 0xe0, 4, 30, 0xe0, 3, 10, 0xe0, 7, 0})
+		f.Add(isClient, uint8(0x35), []byte{2, 7, 0xe3, 3, 90, 0xe0, 5, 0, 0xe0, 0, 100, 0xe0, 1, 6, 6, 3, 0xe0, 2, 0xff})
+		f.Add(isClient, uint8(0xff), []byte{9, 1, 3, 250, 0xe0, 0x20, 3, 1, 8, 2, 0, 9, 3, 250, 0xe1, 2, 0, 0xe0})
+	}
+	// Next message went on with one cut short for lack of entropy to send a ping within it.
+	f.Add(true, uint8(0xff), []byte("01!A17000"))
+	f.Fuzz(func(t *testing.T, isClient bool, sizes uint8, script []byte) {
+		if len(script) > 256 {
+			return
+		}
+		testWebsocketNested(t, isClient, sizes, script)
+	})
+}
+
+type wsFault string
+
+func (err wsFault) Error() string { return string(err) }
+
+const (
+	errWSEntropy wsFault = "entropy failed"
+	errWSWrite   wsFault = "write failed"
+)
+
+// wsNested is the transport of its wsPeer and runs script on every call to it.
+type wsNested struct {
+	wsTransport      // For what it does not override.
+	t                *testing.T
+	p                wsPeer
+	script           *wsScript
+	isClient, isOpen bool
+	rheld, wheld     bool // Reading or writing would wait on the call being made.
+
+	in       []byte
+	fed      []wsMessage // As wsPeer.sent.
+	pings    [][]byte    // Payload of those fed.
+	fedClose bool
+
+	out        []byte    // Yet to make a whole frame.
+	frames     []wsFrame // Sent by p.
+	answered   int       // Pings fed up to the last answered.
+	inMsg      bool      // Last data frame in frames has another follow.
+	closing    bool      // Close frame is being or was sent.
+	cut        bool      // A message was sent in part and can not go on.
+	failed     bool      // A write to the transport did.
+	entropyOps int       // Calls until one fails, 0 for none.
+	writeOps   int
+	noEntropy  int // Failed calls.
+}
+
+func (m *wsNested) Read(b []byte) (int, error) {
+	if !m.isOpen {
+		if len(m.out) > 0 {
+			m.in, m.out = appendWSResponse(nil, m.out), nil
+		}
+		n := copy(b, m.in)
+		m.in = m.in[n:]
+		return n, nil
+	}
+	how := m.script.next()
+	for range how & 3 {
+		m.act()
+	}
+	n := copy(b[:min(len(b), wsSizes[how>>5])], m.in)
+	m.in = m.in[n:]
+	if n == 0 {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return n, nil
+}
+
+func (m *wsNested) Write(b []byte) (int, error) {
+	if !m.isOpen {
+		m.out = append(m.out, b...)
+		return len(b), nil
+	} else if m.failed {
+		m.t.Fatalf("wrote %q after failing to write", b)
+	}
+	defer func(held bool) { m.wheld = held }(m.wheld)
+	m.wheld = true
+	m.closing = m.closing || b[0]&0xf == byte(websocket.FrameClose)
+	how := m.script.next()
+	for range how & 3 {
+		m.act()
+	}
+	if m.writeOps > 0 {
+		m.writeOps--
+		if m.writeOps == 0 {
+			m.failed = true
+			return int(how) % len(b), errWSWrite
+		}
+	}
+	m.out = append(m.out, b...)
+	for len(m.out) > 0 {
+		f, rest, _, err := nextWSFrame(m.out, m.isClient)
+		if err == io.ErrUnexpectedEOF || err == nil && !f.whole {
+			break
+		} else if err != nil {
+			m.t.Fatalf("sent invalid frame %q", m.out)
+		}
+		m.out = rest
+		m.sent(f)
+	}
+	return len(b), nil
+}
+
+// sent checks a frame sent may follow those before.
+func (m *wsNested) sent(f wsFrame) {
+	if m.p.closed {
+		m.t.Fatalf("sent %v after closing", f.op)
+	}
+	switch f.op {
+	case websocket.FramePong:
+		i := m.answered
+		for i < len(m.pings) && !bytes.Equal(m.pings[i], f.payload) {
+			i++
+		}
+		if i == len(m.pings) {
+			m.t.Fatalf("pong %q answers no ping", f.payload)
+		}
+		m.answered = i + 1
+	case websocket.FramePing:
+		if len(f.payload) != 4 || binary.BigEndian.Uint32(f.payload) < m.p.ping {
+			m.t.Fatalf("sent ping %q after %d", f.payload, m.p.ping)
+		}
+		m.p.ping, m.p.pinged = binary.BigEndian.Uint32(f.payload), true
+	case websocket.FrameClose:
+		m.p.closed = true
+	default:
+		if m.cut {
+			m.t.Fatalf("sent %v %q after a message cut short", f.op, f.payload)
+		} else if (f.op == websocket.FrameContinuation) != m.inMsg {
+			m.t.Fatalf("sent %v with message begun=%v", f.op, m.inMsg)
+		}
+		m.inMsg = !f.fin
+	}
+	m.frames = append(m.frames, f)
+}
+
+func (m *wsNested) entropy(dst []byte) (int, error) {
+	if m.entropyOps > 0 {
+		m.entropyOps--
+		if m.entropyOps == 0 {
+			m.noEntropy++
+			return 0, errWSEntropy
+		}
+	}
+	for i := range dst {
+		dst[i] = byte(len(m.frames)*7 + i + 1)
+	}
+	return len(dst), nil
+}
+
+// feed has p be sent a frame.
+func (m *wsNested) feed(b0 byte, payload []byte) {
+	if m.fedClose {
+		return
+	}
+	m.fedClose = b0&0xf == byte(websocket.FrameClose)
+	var key [4]byte
+	mask := byte(0)
+	if !m.isClient {
+		key, mask = [4]byte{0x51, 0xa2, 0x13, 0xf4}, 0x80
+	}
+	if len(payload) > 125 {
+		m.in = binary.BigEndian.AppendUint16(append(m.in, b0, mask|126), uint16(len(payload)))
+	} else {
+		m.in = append(m.in, b0, mask|byte(len(payload)))
+	}
+	if !m.isClient {
+		m.in = append(m.in, key[:]...)
+	}
+	for i, c := range payload {
+		m.in = append(m.in, c^key[i%4])
+	}
+}
+
+// act does what script has next, if p does not block on it.
+func (m *wsNested) act() {
+	if len(m.script.b) == 0 {
+		return
+	}
+	op, arg := m.script.next(), m.script.next()
+	noEntropy := m.noEntropy
+	switch op % 10 {
+	case 0:
+		if !m.fedClose {
+			ping := append(bytes.Repeat([]byte{arg}, int(arg)%124), byte(len(m.pings))) // Told from those before.
+			m.pings = append(m.pings, ping)
+			m.feed(0x89, ping)
+		}
+	case 1:
+		if m.fedClose {
+			return
+		}
+		typ, fin := websocket.FrameContinuation, arg&1
+		if len(m.fed) == 0 || m.fed[len(m.fed)-1].whole {
+			typ = websocket.FrameText
+			m.fed = append(m.fed, wsMessage{op: typ})
+		}
+		payload := bytes.Repeat([]byte{arg}, int(arg)*2)
+		msg := &m.fed[len(m.fed)-1]
+		msg.data, msg.whole = append(msg.data, payload...), fin != 0
+		m.feed(fin<<7|byte(typ), payload)
+	case 2:
+		if !m.rheld {
+			m.rheld = true
+			m.p.read(m.t, wsSizes[arg>>5])
+			m.rheld = false
+		}
+	case 3, 4:
+		if !m.wheld {
+			m.write(arg, op%10 == 3)
+			m.checkPinged(noEntropy)
+		}
+	case 5:
+		wasEnded := m.ended()
+		key, err := m.p.conn.Ping()
+		m.p.key = max(m.p.key, key) // Another may have been called meanwhile.
+		if err == nil && wasEnded || err != nil && !m.ended() && m.noEntropy == noEntropy {
+			m.t.Fatalf("ping: %v, after end=%v", err, wasEnded)
+		}
+		m.checkPinged(noEntropy)
+	case 6:
+		if !m.wheld {
+			m.wheld = true
+			wasClosed := m.p.closed
+			err := m.p.conn.CloseWrite(websocket.StatusCode(3000+int(arg)), "bye")
+			if err == nil && (wasClosed || !m.p.closed) || err != nil && !m.ended() && m.noEntropy == noEntropy {
+				m.t.Fatalf("close: %v, closed before=%v after=%v", err, wasClosed, m.p.closed)
+			}
+			m.wheld = false
+		}
+	case 7:
+		m.feed(0x88, []byte{3000 >> 8, 3000 & 0xff, 'x'})
+	case 8:
+		m.entropyOps = int(arg&7) + 1
+	case 9:
+		m.writeOps = int(arg&7) + 1
+	}
+}
+
+// checkPinged checks that no ping is left for another call to send, unless for lack of entropy since it was as given.
+func (m *wsNested) checkPinged(noEntropy int) {
+	if !m.wheld && !m.ended() && m.noEntropy == noEntropy && m.p.ping < m.p.key {
+		m.t.Fatalf("ping %d left unsent, last was %d", m.p.key, m.p.ping)
+	}
+}
+
+// ended returns true if p is to fail writing a message.
+func (m *wsNested) ended() bool { return m.failed || m.cut || m.closing || m.p.readErr != nil }
+
+func (m *wsNested) write(arg byte, fin bool) {
+	m.wheld = true
+	defer func() { m.wheld = false }()
+	data := make([]byte, int(arg)*4)
+	for i := range data {
+		data[i] = arg ^ byte(i>>3)
+	}
+	wasEnded, noEntropy, first := m.ended(), m.noEntropy, len(m.frames)
+	err := m.p.conn.WriteFragment(websocket.FrameBinary, data, fin)
+	var sent []byte
+	frames := 0
+	for _, f := range m.frames[first:] {
+		if f.op <= websocket.FrameBinary {
+			sent = append(sent, f.payload...)
+			frames++
+		}
+	}
+	switch {
+	case !bytes.HasPrefix(data, sent):
+		m.t.Fatalf("sent %q of %q", sent, data)
+	case err == nil && (wasEnded || frames == 0 || len(sent) != len(data) || m.inMsg == fin):
+		m.t.Fatalf("wrote %d/%d bytes in %d frames, fin=%v, after end=%v", len(sent), len(data), frames, fin, wasEnded)
+	case err != nil && !m.ended() && m.noEntropy == noEntropy:
+		m.t.Fatal("write:", err)
+	case err != nil && frames > 0:
+		m.cut = true
+	}
+	if werr := m.p.conn.Err(); (werr != nil) != m.ended() {
+		m.t.Fatalf("after write error %v of %d/%d bytes sent: next is to fail with %v, want failure=%v", err, len(sent), len(data), werr, m.ended())
+	}
+}
+
+func testWebsocketNested(t *testing.T, isClient bool, sizes uint8, script []byte) {
+	m := &wsNested{t: t, isClient: isClient, script: &wsScript{b: script}}
+	conn := new(websocket.Conn)
+	txSize := websocket.MinBufferSize + int(sizes>>4)
+	if isClient {
+		txSize += 100 // For the request to fit.
+	}
+	err := conn.Configure(make([]byte, websocket.MinBufferSize+int(sizes&0xf)), make([]byte, txSize), websocket.Config{Entropy: m.entropy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.p.conn = conn
+	if isClient {
+		var hdr httpraw.HeaderV1
+		hdr.Reset(make([]byte, 0, 512), 16)
+		hdr.SetRequestTarget("/")
+		hdr.Set("Host", "h")
+		err = conn.OpenClient(m, &hdr, sha1.New())
+	} else {
+		err = conn.OpenServer(m)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.isOpen = true
+	for len(m.script.b) > 0 {
+		m.act()
+	}
+
+	// Nothing fails from here on, so all that is owed is to be sent.
+	m.entropyOps, m.writeOps = 0, 0
+	m.rheld = true
+	for m.p.read(t, 80000) {
+	}
+	if m.p.readErr != nil { // Its answer may have lacked entropy before.
+		if _, err := conn.NextMessage(); err != m.p.readErr {
+			t.Fatalf("read error %v, then %v", m.p.readErr, err)
+		}
+	}
+	if len(m.p.rcvd) != len(m.fed) {
+		t.Fatalf("received %d messages of %d", len(m.p.rcvd), len(m.fed))
+	}
+	for i, want := range m.fed {
+		if got := m.p.rcvd[i]; got.op != want.op || got.whole != want.whole || !bytes.Equal(got.data, want.data) {
+			t.Fatalf("message %d: want %v whole=%v %q, got %v whole=%v %q", i, want.op, want.whole, want.data, got.op, got.whole, got.data)
+		}
+	}
+	switch {
+	case m.fedClose != (m.p.readErr != nil):
+		t.Fatalf("sent Close=%v, read error %v", m.fedClose, m.p.readErr)
+	case m.failed || m.cut || m.p.closed:
+	case m.fedClose:
+		t.Fatal("Close not answered")
+	case m.answered != len(m.pings):
+		t.Fatalf("answered up to ping %d of %d", m.answered, len(m.pings))
+	case m.p.key != 0:
+		if !m.p.pinged || m.p.ping != m.p.key {
+			t.Fatalf("ping %d not sent, last was %d", m.p.key, m.p.ping)
+		}
+		m.feed(0x8a, binary.BigEndian.AppendUint32(nil, m.p.key))
+		m.p.read(t, 80000)
+		if done, err := conn.PingDone(m.p.key); !done || err != nil {
+			t.Fatalf("ping answered, got %v %v", done, err)
+		}
+	}
+	ended := m.failed || m.cut
+	if conn.Close(); !ended && !m.p.closed {
+		t.Fatal("closed without Close frame")
+	} else if err := conn.Err(); err != net.ErrClosed {
+		t.Fatal("after closing:", err)
+	}
 }
